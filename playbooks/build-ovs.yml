@@ -1,0 +1,86 @@
+---
+- name: Build OpenvSwitch package ({{ ovs_version }}) for Rocky Linux 10
+  hosts: localhost
+  vars:
+    build_directory: /tmp/ovs
+    output_directory: /ext/output/ovs
+
+  tasks:
+    - name: Check ovs_version is defined
+      ansible.builtin.assert:
+        that:
+          - ovs_version is defined
+        fail_msg: OVS version needs to be specified
+
+    - name: Install build tools
+      become: true
+      ansible.builtin.dnf:
+        name:
+          - '@Development Tools'
+          - rpm-build
+          - dnf-plugins-core
+        state: latest
+
+    - name: Clear build directory
+      ansible.builtin.file:
+        path: '{{ build_directory }}'
+        state: absent
+
+    - name: Clone OVS repository
+      ansible.builtin.git:
+        repo: 'https://github.com/openvswitch/ovs/'
+        dest: '{{ build_directory }}'
+        version: 'v{{ ovs_version }}'
+        update: false
+
+    - name: Create temporary spec file
+      block:
+        - name: Set version for temporary spec file
+          ansible.builtin.command:
+            chdir: '{{ build_directory }}'
+            cmd: sed -e 's/@VERSION@/0.0.1/' rhel/openvswitch-fedora.spec.in
+          register: temp_spec
+
+        - name: Write temporary spec file
+          copy:
+            content: '{{ temp_spec.stdout }}'
+            dest: '{{ build_directory }}/ovs.spec'
+
+    - name: Ensure the crb repository is enabled
+      become: true
+      ansible.builtin.command:
+        cmd: dnf config-manager --set-enabled crb
+
+    - name: Install build dependencies
+      become: true
+      ansible.builtin.command:
+        cmd: dnf builddep -y {{ build_directory }}/ovs.spec
+
+    - name: Bootstrap OVS
+      ansible.builtin.command:
+        chdir: '{{ build_directory }}'
+        cmd: ./boot.sh
+        creates: '{{ build_directory }}/configure'
+
+    - name: Configure OVS
+      ansible.builtin.command:
+        chdir: '{{ build_directory }}'
+        cmd: ./configure --prefix=/usr --localstatedir=/var --sysconfdir=/etc
+        creates: '{{ build_directory }}/config.status'
+
+    - name: Build OVS RPMs
+      ansible.builtin.command:
+        chdir: '{{ build_directory }}'
+        cmd: make rpm-fedora
+        creates: '{{ build_directory}}/rpm/rpmbuild'
+
+    - name: Ensure output directory exists
+      ansible.builtin.file:
+        path: '{{ output_directory }}'
+        state: directory
+
+    - name: Copy RPMs for upload
+      ansible.builtin.copy:
+        src: '{{ build_directory }}/rpm/rpmbuild/'
+        dest: '{{ output_directory }}'
+        remote_src: true

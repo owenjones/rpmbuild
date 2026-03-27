@@ -1,0 +1,107 @@
+---
+- name: Build Open Virtual Network package ({{ ovn_version }}) for Rocky Linux 10
+  hosts: localhost
+  vars:
+    build_directory: /tmp/ovn
+    output_directory: /ext/output/ovn
+
+  tasks:
+    - name: Check ovn_version is defined
+      ansible.builtin.assert:
+        that:
+          - ovn_version is defined
+        fail_msg: OVN version needs to be specified
+
+    - name: Install build tools
+      become: true
+      ansible.builtin.dnf:
+        name:
+          - '@Development Tools'
+          - rpm-build
+          - dnf-plugins-core
+        state: latest
+
+    - name: Clear build directory
+      ansible.builtin.file:
+        path: '{{ build_directory }}'
+        state: absent
+
+    - name: Clone OVN repository
+      ansible.builtin.git:
+        repo: 'https://github.com/ovn-org/ovn'
+        dest: '{{ build_directory }}'
+        version: 'v{{ ovn_version }}'
+        update: false
+        recursive: true # include OVS source
+
+    - name: Create temporary spec file
+      block:
+        - name: Set version for temporary spec file
+          ansible.builtin.command:
+            chdir: '{{ build_directory }}'
+            cmd: sed -e 's/@VERSION@/0.0.1/' rhel/ovn-fedora.spec.in
+          register: temp_spec
+
+        - name: Write temporary spec file
+          copy:
+            content: '{{ temp_spec.stdout }}'
+            dest: '{{ build_directory }}/ovn.spec'
+
+    - name: Ensure the crb repository is enabled
+      become: true
+      ansible.builtin.command:
+        cmd: dnf config-manager --set-enabled crb
+
+    - name: Install build dependencies
+      become: true
+      ansible.builtin.command:
+        cmd: dnf builddep -y {{ build_directory }}/ovn.spec
+
+    - name: Bootstrap OVN
+      ansible.builtin.command:
+        chdir: '{{ build_directory }}'
+        cmd: ./boot.sh
+        creates: '{{ build_directory }}/configure'
+
+    - name: Prepare OVS source
+      block:
+        - name: Bootstrap OVS
+          ansible.builtin.command:
+            chdir: '{{ build_directory }}/ovs'
+            cmd: ./boot.sh
+            creates: '{{ build_directory }}/ovs/configure'
+
+        - name: Configure OVS
+          ansible.builtin.command:
+            chdir: '{{ build_directory }}/ovs'
+            cmd: ./configure
+            creates: '{{ build_directory }}/ovs/config.status'
+
+        - name: Build OVS Source
+          ansible.builtin.command:
+            chdir: '{{ build_directory }}/ovs'
+            cmd: make dist
+            creates: '{{ build_directory }}/ovs/openvswitch*.tar.gz'
+
+    - name: Configure OVN
+      ansible.builtin.command:
+        chdir: '{{ build_directory }}'
+        cmd: ./configure --prefix=/usr --localstatedir=/var --sysconfdir=/etc
+        creates: '{{ build_directory }}/config.status'
+
+    - name: Build OVN RPMs
+      ansible.builtin.command:
+        chdir: '{{ build_directory }}'
+        cmd: make rpm-fedora
+        creates: '{{ build_directory}}/rpm/rpmbuild'
+
+    - name: Ensure output directory exists
+      ansible.builtin.file:
+        path: '{{ output_directory }}'
+        state: directory
+
+    - name: Copy RPMs for upload
+      ansible.builtin.copy:
+        src: '{{ build_directory }}/rpm/rpmbuild/'
+        dest: '{{ output_directory }}'
+        remote_src: true
